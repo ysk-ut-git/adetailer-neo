@@ -558,8 +558,9 @@ class AfterDetailerScript(scripts.Script):
         pred = filter_by_ratio(pred, args.ad_mask_min_ratio, args.ad_mask_max_ratio)
         pred = filter_k_by(pred, k=args.ad_mask_k, by=args.ad_mask_filter_method)
         pred = self.sort_bboxes(pred)
-        masks = mask_preprocess(
+        masks, pred.bboxes = mask_preprocess(
             pred.masks,
+            pred.bboxes,
             kernel=args.ad_dilate_erode,
             x_offset=args.ad_x_offset,
             y_offset=args.ad_y_offset,
@@ -570,7 +571,9 @@ class AfterDetailerScript(scripts.Script):
 
         if _masked and is_img2img_inpaint(p) and is_inpaint_only_masked(p):
             image_mask = self.get_image_mask(p)
-            masks = self.inpaint_mask_filter(image_mask, masks)
+            masks, pred.bboxes = self.inpaint_mask_filter(
+                image_mask, masks, pred.bboxes
+            )
             if len(masks) == 0:
                 print('No detected mask within "Only masked" Inpaint area...')
 
@@ -610,10 +613,11 @@ class AfterDetailerScript(scripts.Script):
 
     @staticmethod
     def inpaint_mask_filter(
-        img2img_mask: Image.Image, ad_mask: list[Image.Image]
-    ) -> list[Image.Image]:
+        img2img_mask: Image.Image, ad_mask: list[Image.Image], bboxes: list[Any]
+    ) -> tuple[list[Image.Image], list[Any]]:
         assert all(img2img_mask.size == mask.size for mask in ad_mask)
-        return [mask for mask in ad_mask if has_intersection(img2img_mask, mask)]
+        idx = [i for i, m in enumerate(ad_mask) if has_intersection(img2img_mask, m)]
+        return [ad_mask[i] for i in idx], [bboxes[i] for i in idx]
 
     @staticmethod
     def get_image_mask(p: "P") -> Image.Image:
@@ -681,9 +685,11 @@ class AfterDetailerScript(scripts.Script):
         seed, subseed = self.get_seed(p)
         p2.seed = self.get_each_tab_seed(seed, j)
         p2.subseed = self.get_each_tab_seed(subseed, j)
-        p2.denoising_strength = self.get_dynamic_denoise_strength(
-            p2.denoising_strength, pred.bboxes[j], pp.image.size
-        )
+        # when inverted, the bbox is the background instead of a detection
+        if args.ad_mask_merge_invert != "Merge and Invert":
+            p2.denoising_strength = self.get_dynamic_denoise_strength(
+                p2.denoising_strength, pred.bboxes[j], pp.image.size
+            )
 
         p2.cached_c = [None, None]
         p2.cached_uc = [None, None]
