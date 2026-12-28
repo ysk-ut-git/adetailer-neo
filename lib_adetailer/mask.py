@@ -101,19 +101,23 @@ def bbox_area(bbox: list[NUM]) -> NUM:
 
 def mask_preprocess(
     masks: list[Image.Image],
+    bboxes: list[list[NUM]],
     kernel: int = 0,
     x_offset: int = 0,
     y_offset: int = 0,
     merge_invert: int | MergeInvert | str = MergeInvert.NONE,
-) -> list[Image.Image]:
+) -> tuple[list[Image.Image], list[list[NUM]]]:
     """
     The mask_preprocess function takes a list of masks and preprocesses them.
     It dilates and erodes the masks, and offsets them by x_offset and y_offset.
+    The bboxes are filtered and merged together with the masks, so that both lists always match.
 
     Parameters
     ----------
         masks: list[Image.Image]
             A list of masks
+        bboxes: list[list[int | float]]
+            The bbox of each mask
         kernel: int
             kernel size of dilation or erosion
         x_offset: int
@@ -123,20 +127,22 @@ def mask_preprocess(
 
     Returns
     -------
-        list[Image.Image]
-            A list of processed masks
+        tuple[list[Image.Image], list[list[int | float]]]
+            A list of processed masks, and the bbox of each of them
     """
     if not masks:
-        return []
+        return [], []
 
     if x_offset != 0 or y_offset != 0:
         masks = [offset(m, x_offset, y_offset) for m in masks]
 
     if kernel != 0:
         masks = [dilate_erode(m, kernel) for m in masks]
-        masks = [m for m in masks if not is_all_black(m)]
+        idx = [i for i, m in enumerate(masks) if not is_all_black(m)]
+        masks = [masks[i] for i in idx]
+        bboxes = [bboxes[i] for i in idx]
 
-    return mask_merge_invert(masks, mode=merge_invert)
+    return mask_merge_invert(masks, bboxes, mode=merge_invert)
 
 
 # Bbox sorting
@@ -261,24 +267,31 @@ def mask_merge(masks: list[Image.Image]) -> list[Image.Image]:
     return [Image.fromarray(arr)]
 
 
+def bbox_merge(bboxes: list[list[NUM]]) -> list[list[NUM]]:
+    x1, y1, x2, y2 = zip(*bboxes)
+    return [[min(x1), min(y1), max(x2), max(y2)]]
+
+
 def mask_invert(masks: list[Image.Image]) -> list[Image.Image]:
     return [ImageChops.invert(m) for m in masks]
 
 
 def mask_merge_invert(
-    masks: list[Image.Image], mode: int | MergeInvert | str
-) -> list[Image.Image]:
+    masks: list[Image.Image], bboxes: list[list[NUM]], mode: int | MergeInvert | str
+) -> tuple[list[Image.Image], list[list[NUM]]]:
     if isinstance(mode, str):
         mode = MASK_MERGE_INVERT.index(mode)
 
     if mode == MergeInvert.NONE or not masks:
-        return masks
+        return masks, bboxes
 
     if mode == MergeInvert.MERGE:
-        return mask_merge(masks)
+        return mask_merge(masks), bbox_merge(bboxes)
 
     if mode == MergeInvert.MERGE_INVERT:
-        merged = mask_merge(masks)
-        return mask_invert(merged)
+        inverted = mask_invert(mask_merge(masks))
+        bbox = inverted[0].getbbox()
+        # the detection covers the whole image; nothing is left to inpaint
+        return (inverted, [list(bbox)]) if bbox else ([], [])
 
     raise RuntimeError

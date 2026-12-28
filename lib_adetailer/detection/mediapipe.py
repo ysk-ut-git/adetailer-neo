@@ -75,6 +75,9 @@ def _mediapipe_face_mesh(
         outline = cv2.convexHull(points).reshape(-1).tolist()
         draw.polygon(outline, fill="white")
 
+        if mask.getbbox() is None:  # entirely outside of the image
+            continue
+
         masks.append(mask)
         confidences.append(1.0)
 
