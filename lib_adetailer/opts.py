@@ -25,6 +25,14 @@ def dynamic_denoise_strength(
     return denoise_strength * denoise_modifier
 
 
+def limit_megapixels(width: int, height: int, limit: float) -> tuple[int, int]:
+    if limit <= 0.0 or width * height <= limit * 1024 * 1024:
+        return width, height
+
+    scale = math.sqrt(limit * 1024 * 1024 / (width * height))
+    return tuple(max(256, int(v * scale / 64.0) * 64) for v in (width, height))
+
+
 class OptimalCropSize:
 
     @staticmethod

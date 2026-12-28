@@ -28,6 +28,7 @@ from lib_adetailer.args import (
     InpaintBBoxMatchMode,
     SkipImg2ImgOrig,
 )
+from lib_adetailer.cond_reuse import ADetailerImg2Img, CondStore
 from lib_adetailer.controlnet import ControlNetExt, get_cn_models
 from lib_adetailer.mask import (
     filter_by_ratio,
@@ -37,7 +38,12 @@ from lib_adetailer.mask import (
     mask_preprocess,
     sort_bboxes,
 )
-from lib_adetailer.opts import OptimalCropSize, dynamic_denoise_strength
+from lib_adetailer.opts import (
+    OptimalCropSize,
+    dynamic_denoise_strength,
+    limit_megapixels,
+)
+from lib_adetailer.progress import Slot, progress_slot, reserve
 from lib_adetailer.ui import WebuiInfo, adui, ordinal, suffix
 from lib_adetailer.utils import ensure_pil_image, print
 from lib_adetailer.utils.helper import (
@@ -55,7 +61,7 @@ from lib_adetailer.utils.p_method import (
 )
 from PIL import Image, ImageChops
 
-from modules import errors, images, paths, script_callbacks, scripts, shared
+from modules import errors, images, masking, paths, script_callbacks, scripts, shared
 from modules.processing import (
     Processed,
     StableDiffusionProcessingImg2Img,
@@ -427,7 +433,7 @@ class AfterDetailerScript(scripts.Script):
         scheduler = self.get_scheduler(p, args)
         override_settings = self.get_override_settings(args)
 
-        i2i = StableDiffusionProcessingImg2Img(
+        i2i = ADetailerImg2Img(
             init_images=[image],
             resize_mode=0,
             denoising_strength=args.ad_denoising_strength,
@@ -467,6 +473,7 @@ class AfterDetailerScript(scripts.Script):
 
         i2i.cached_c = [None, None]
         i2i.cached_uc = [None, None]
+        i2i.cond_store = self.get_cond_store(p)
         i2i.scripts, i2i.script_args = self.script_filter(p, args)
         i2i._ad_disabled = True
         i2i._ad_inner = True
@@ -477,6 +484,35 @@ class AfterDetailerScript(scripts.Script):
             i2i.control_net_disabled = True
 
         return i2i
+
+    @staticmethod
+    def get_cond_store(p: "P") -> CondStore:
+        if not hasattr(p, "_ad_cond_store"):
+            p._ad_cond_store = CondStore()
+        p._ad_cond_store.absorb(p)
+        return p._ad_cond_store
+
+    @staticmethod
+    def should_skip_large(p2: "P") -> bool:
+        threshold: float = opts.data.get("ad_skip_large_region", 0.0)
+        if threshold <= 0.0 or not p2.inpaint_full_res:
+            return False
+
+        region = masking.get_crop_region_v2(
+            p2.image_mask.convert("L"), p2.inpaint_full_res_padding
+        )
+        if region is None:
+            return False
+
+        x1, y1, x2, y2 = masking.expand_crop_region(
+            region, p2.width, p2.height, *p2.image_mask.size
+        )
+        scale = ((p2.width * p2.height) / ((x2 - x1) * (y2 - y1))) ** 0.5
+        if scale >= threshold:
+            return False
+
+        print(f"Skipped: Region is already {x2 - x1}x{y2 - y1} ({scale:.2f}x)")
+        return True
 
     def save_image(self, p: "P", image, *, condition: str, suffix: str):
         if not opts.data.get(condition, False):
@@ -656,6 +692,19 @@ class AfterDetailerScript(scripts.Script):
             p2.width, p2.height = self.get_optimal_crop_image_size(
                 p2.width, p2.height, pred.bboxes[j]
             )
+            p2.width, p2.height = limit_megapixels(
+                p2.width, p2.height, opts.data.get("ad_max_megapixels", 0.0)
+            )
+
+    def before_process_batch(self, p: "P", *args, batch_number: int = 0, **kwargs):
+        if getattr(p, "_ad_disabled", False) or not self.is_ad_enabled(*args):
+            return
+
+        tabs = sum(not arg.need_skip() for arg in self.get_args(p, *args))
+        reserve(
+            jobs_per_batch=2 if getattr(p, "enable_hr", False) else 1,
+            slots_per_batch=tabs * p.batch_size,
+        )
 
     def process(self, p: "P", *args):
         if getattr(p, "_ad_disabled", False):
@@ -691,6 +740,7 @@ class AfterDetailerScript(scripts.Script):
         args: ADetailerArgs,
         *,
         n: int = 0,
+        progress: Slot,
     ) -> bool:
         if state.interrupted or state.skipped:
             return False
@@ -736,13 +786,14 @@ class AfterDetailerScript(scripts.Script):
 
         steps = len(masks)
         processed = None
-        state.job_count += steps
+        progress.split(steps)
 
         if args.is_mediapipe():
             print(f"MediaPipe: {steps} Detected")
 
         p2 = copy(i2i)
         for j in range(steps):
+            progress.region(j, steps)
             p2.image_mask = masks[j]
             p2.init_images[0] = ensure_pil_image(p2.init_images[0], "RGB")
             self.i2i_prompts_replace(p2, ad_prompts, ad_negatives, j)
@@ -752,13 +803,18 @@ class AfterDetailerScript(scripts.Script):
 
             self.fix_p2(p, p2, pp, args, pred, j)
 
-            processed = process_images(p2)
+            if self.should_skip_large(p2):
+                continue
+
+            print(f"Tab {n + 1} - Inpainting {j + 1}/{steps} ({p2.width}x{p2.height})")
+            result = process_images(p2)
 
             p2.close()
 
-            if not processed.images:
-                processed = None
+            if not result.images:
                 break
+
+            processed = result
 
             self.compare_prompt(p.extra_generation_params, processed, n=n)
             p2 = copy(i2i)
@@ -790,7 +846,10 @@ class AfterDetailerScript(scripts.Script):
             for n, args in enumerate(arg_list):
                 if args.need_skip():
                     continue
-                is_processed |= self._postprocess_image_inner(p, pp, args, n=n)
+                with progress_slot(f"ADetailer {ordinal(n + 1)}") as progress:
+                    is_processed |= self._postprocess_image_inner(
+                        p, pp, args, n=n, progress=progress
+                    )
 
         if is_processed and not is_skip_img2img(p):
             self.save_image(
@@ -950,6 +1009,32 @@ def on_ui_settings():
 </ul>
                 """
         ),
+    )
+
+    shared.opts.add_option(
+        "ad_max_megapixels",
+        shared.OptionInfo(
+            default=0.0,
+            label="Maximum inpainting resolution in Megapixels",
+            component=gr.Slider,
+            component_args={"minimum": 0.0, "maximum": 4.0, "step": 0.05},
+            **args,
+        )
+        .info("lower = faster but less detail ; 0 = no limit")
+        .info('only affects when "Use separate Width/Height" is off'),
+    )
+
+    shared.opts.add_option(
+        "ad_skip_large_region",
+        shared.OptionInfo(
+            default=0.0,
+            label="Skip regions that would be enlarged by less than this ratio",
+            component=gr.Slider,
+            component_args={"minimum": 0.0, "maximum": 4.0, "step": 0.1},
+            **args,
+        )
+        .info("e.g. large faces already refined by Hires. fix")
+        .info("1 = skip when inpainting would lower the resolution ; 0 = never skip"),
     )
 
 

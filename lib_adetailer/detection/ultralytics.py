@@ -1,5 +1,6 @@
 import os
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -30,6 +31,22 @@ def screw_yolo():
     os.mkdir = orig2
 
 
+@lru_cache(maxsize=2)
+def _load(model_path: str, mtime: float):
+    from ultralytics import YOLO
+
+    return YOLO(model_path)
+
+
+def load_yolo(model_path: os.PathLike):
+    if "-world" in str(model_path):  # large ; set_classes modifies the model
+        from ultralytics import YOLO
+
+        return YOLO(model_path)
+
+    return _load(str(model_path), os.path.getmtime(model_path))
+
+
 def ultralytics_predict(
     model_path: os.PathLike,
     image: Image.Image,
@@ -37,9 +54,7 @@ def ultralytics_predict(
     device: str = "",
     classes: str = "",
 ) -> PredictOutput:
-    from ultralytics import YOLO
-
-    model = YOLO(model_path)
+    model = load_yolo(model_path)
 
     if bool(classes) and "-world" in str(model_path):
         if parsed := [c.strip() for c in classes.split(",") if c.strip()]:
